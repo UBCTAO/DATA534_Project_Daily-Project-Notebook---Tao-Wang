@@ -1,0 +1,340 @@
+---
+title: "Daily Project Notebook"
+author: "Tao Wang"
+date: "2026-02-02"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+
+## Day 1 — January 30, 2026
+
+### Morning — Rethinking the project after feedback
+
+We had a short team call at 10am.
+
+In the midterm proposal we only planned to:
+
+* wrap a few GitHub REST endpoints;
+* return tidy tibbles.
+
+The professor’s feedback was clear:
+
+* “This is a good start, but it’s too simple.You should add some real analysis so that you can show this project on your CV.”
+
+After the call I re-read our slides. I agreed with him.
+A pure wrapper is basically “plumbing”. Good practice, but not very exciting.
+
+So we decided to extend the scope:
+
+1. **Add a repository health score** that combines several signals.
+2. **Add bus factor metrics** to talk about maintainer risk.
+3. **Add activity trend functions** so we can plot time series in the vignette.
+
+We also changed the internal task split:
+
+* `globals.R` was moved from Haozhong to me.
+  It touches almost every column name that my analytics functions will use,
+  so it made sense to keep it together with my code.
+
+At this point I knew my part would be heavier than in the original plan,
+but it also turns the project into something I would actually use myself.
+
+---
+
+### Midday — Implementing `globals.R`
+
+Goal: remove annoying “no visible binding for global variable” notes in `R CMD check`.
+
+I created `R/globals.R` and added:
+
+```r
+utils::globalVariables(c(
+  "author_login", "n_commits", "share",
+  "date", "period", "commits", "repo",
+  "health_score", "commits_last_window",
+  "n_unique_authors_last_year", "days_since_last_commit",
+  "top_1_share", "top_3_share", "risk_level"
+))
+```
+
+Reasoning:
+
+* I listed all columns that appear inside dplyr pipelines.
+* If I forget to add one, `R CMD check` will remind me, so this file is a “central list”.
+
+This is not “exciting” work, but it keeps the package clean and quiet.
+
+---
+
+### Afternoon — Designing the health score (`repo_health.R`)
+
+This was the most “thinking heavy” part of the day.
+
+**Question 1: What is a “healthy” repo?**
+
+I wrote down what I personally look at when I pick a dependency:
+
+1. Is the repo **active recently**?
+2. Is it maintained by a **small group or a single person**?
+3. How **recent** was the last commit?
+
+We do not have issue / PR data in this version, so I limited myself to:
+
+* recent commit count;
+* number of unique authors;
+* days since last commit.
+
+**Question 2: How to turn this into a score?**
+
+My first instinct was a 0–100 score.
+But with only three dimensions, 100 felt fake.
+
+So I did:
+
+* 25 points for **activity** (commits in last 90 days);
+* 25 points for **diversity** (unique authors in last year);
+* 25 points for **recency** (days since last commit).
+
+Maximum = **75**.
+If we add more metrics in the future, we can extend the scale.
+
+For recency I set:
+
+* $≤ 7$ days → 25
+* $≤ 30$ days → 18
+* $≤ 90$ days → 10
+* $≤ 365$ days → 5
+* $> 365$ days → 0
+
+This matches my own feeling: if a repo has not been touched for more than a year,
+it is basically “sleeping”.
+
+I then implemented `gh_repo_health(owner, repo, ...)` which:
+
+1. calls `gh_repo_summary()` for basic metadata;
+2. calls `gh_repo_commits()` for commit history;
+3. aggregates everything into a one-row tibble with the score and raw metrics.
+
+---
+
+### Late afternoon — Bus factor (`bus_factor.R`) and trends (`metrics.R`, `compare_trends.R`)
+
+#### `gh_bus_factor()`
+
+I read a couple of blog posts about “bus factor”.
+Most of them use simple rules like “if the top developer does > 50% of commits, be careful”.
+
+I decided to use **top 3 developers** instead of just top 1,
+because in many R projects there is one main author plus one or two “co-maintainers”.
+
+Rules I used:
+
+* `top_3_share < 0.5` → **LOW** risk
+* `0.5 ≤ top_3_share ≤ 0.8` → **MEDIUM** risk
+* `top_3_share > 0.8` → **HIGH** risk
+
+The function returns:
+
+* a `contributors` tibble (one row per author);
+* a `summary` tibble (single row with the percentages and risk level).
+
+This will be very useful for a “story slide” in the final talk.
+
+\newline 
+
+#### `gh_activity_trend()` and `gh_compare_trends()`
+
+For the final demo we want nice plots:
+
+* how active `ggplot2` is over time;
+* how it compares to `dplyr`, `data.table`, `rlang`.
+
+So I wrote:
+
+* `gh_activity_trend()` – group commits of one repo by week or month;
+* `gh_compare_trends()` – call that function for each repo in a vector.
+
+Both functions only return tidy tibbles;
+all plotting will be done in the vignette and the demo script.
+
+---
+
+### Problems and fixes (Day 1)
+
+1. **Column name mismatch**
+
+   * Chongwen’s code used `author_login`; I mistakenly wrote `author`.
+   * My summaries crashed because the column did not exist.
+   * We decided to keep `author_login` everywhere. I changed my code.
+
+2. **Repos with zero commits in the time window**
+
+   * Some repos have old commits but nothing after the `since` date.
+   * My code tried to compute statistics on an empty tibble.
+   * I added checks: if there are no commits, we return zeros and a low health score,
+     but the function still returns a valid tibble.
+
+3. **Date and time zone handling**
+
+   * GitHub returns ISO date-time strings.
+   * I had to be careful to convert them with `as.POSIXct` and then `as.Date`.
+   * I kept everything in UTC to avoid surprises.
+
+---
+
+### Commits (Day 1)
+
+* `feat: add globals.R for R CMD check`
+* `feat: implement gh_repo_health()`
+* `feat: add gh_bus_factor()`
+* `feat: implement activity_trend and compare_trends`
+
+---
+
+## Day 2 — January 31, 2026
+
+### Morning — Testing and cleaning
+
+Today the goal was simple: make my code **trustworthy**.
+
+#### 1. Tests for activity and trends (`test-activity.R`)
+
+I wrote tests to check:
+
+* `gh_activity_trend()` returns `period` and `commits` columns;
+* `gh_compare_trends()` returns one row per repo × period;
+* `gh_bus_factor()` returns both `contributors` and `summary`;
+* health scores are always between 0 and 75.
+
+Because these tests hit the GitHub API, they depend on `GITHUB_TOKEN`.
+On CI the token may be missing, so I added:
+
+```r
+skip_if(Sys.getenv("GITHUB_TOKEN") == "", "No GitHub token")
+```
+
+This keeps the pipeline green:
+locally I still run the full tests, on CI they are skipped if needed.
+
+#### 2. Tests for `globals.R` (`test-globals.R`)
+
+This test is small but important.
+It simply checks that `globals.R` can be sourced without error.
+If we accidentally remove a column name or rename something, the check will catch it.
+
+---
+
+### Midday — Debugging edge cases
+
+While writing tests I found a few more issues.
+
+1. **Single contributor repo**
+
+   * For some repos almost all work is done by one person.
+   * In that case `top_3_share` is 1.0. The function is correct, but the output looks scary.
+   * I left the metric as is, but added a short explanation in the documentation:
+     “100% top-3 share means the project is basically a single-maintainer repo.”
+
+2. **Missing `author_login`**
+
+   * Some commits (for example from web UI) have missing `author_login`.
+   * These rows made my `count()` results inconsistent.
+   * Together with Chongwen we agreed to filter them out with
+     `filter(!is.na(author_login))` in the lower-level functions.
+
+3. **`devtools::check()` notes**
+
+   * I ran `devtools::check()` and got two NOTES:
+     one about `.github`, one about non-standard top-level files.
+   * We decided to keep them, because for this course it is more important
+     to show CI, license, and contributing files than to be 100% CRAN-ready.
+
+---
+
+### Afternoon — Final local check
+
+To be safe, I ran the full pipeline on my machine:
+
+```r
+devtools::document()
+devtools::test()
+devtools::check()
+```
+
+Result:
+
+* All tests passed.
+* No errors, no warnings.
+* Only the expected two NOTES from `.github` and extra markdown files.
+
+At this point I felt comfortable tagging my work as “done” and letting teammates build on top.
+
+---
+
+### What I learned from this project part
+
+Compared to our first proposal, my role changed a lot:
+
+* At first I thought I would just write a few wrapper functions.
+* In the final version I designed the main analytics layer of the package.
+
+Key takeaways for myself:
+
+1. **Turning vague ideas into numbers is hard.**
+   “Health” and “bus factor” are fuzzy concepts.
+   I had to make clear, simple rules and accept that they are not perfect.
+
+2. **Edge cases appear late.**
+   Most bugs came from small repos, missing authors, or empty time windows.
+   Tests forced me to handle those cases properly.
+
+3. **API work and statistics work fit well together.**
+   Fetching data is only the first step.
+   The interesting part is the story we can tell after some simple modelling.
+
+If we had more time, I would like to include issue and PR metrics
+(e.g. median time to close an issue) and merge them into the health score.
+
+---
+
+### Commits (Day 2)
+
+* `test: add tests for activity functions`
+* `test: add tests for globals`
+* `fix: handle single contributor case`
+* `docs: fix roxygen warnings`
+
+---
+
+## Summary of my contributions
+
+| File / Area        | Description                                     | Status |
+| ------------------ | ----------------------------------------------- | ------ |
+| `globals.R`        | Registered all column names for dplyr pipelines | Done   |
+| `repo_health.R`    | Health score design and implementation          | Done   |
+| `bus_factor.R`     | Bus factor metrics and risk levels              | Done   |
+| `metrics.R`        | Single-repo activity trend helper               | Done   |
+| `compare_trends.R` | Multi-repo trend comparison helper              | Done   |
+| `test-activity.R`  | Tests for analytics functions                   | Done   |
+| `test-globals.R`   | Sanity check for `globals.R`                    | Done   |
+
+### Key design decisions I made
+
+1. **Maximum health score = 75**
+   – matches the three 25-point components we currently have.
+
+2. **Bus factor uses top 3 contributors**
+   – more realistic than only looking at the single top author.
+
+3. **Risk thresholds = 50% and 80%**
+   – simple to explain in the presentation and enough to separate LOW / MEDIUM / HIGH.
+
+4. **Skip API tests without `GITHUB_TOKEN`**
+   – keeps GitHub Actions green while still allowing full tests locally.
+
+
